@@ -1,0 +1,312 @@
+// Copyright (c) 2026 gortex — https://gortex.xyz — https://gortex.xyz/gmcplugins
+// SPDX-License-Identifier: GPL-3.0-only
+// gortex | https://g-world.fun
+
+package xyz.gortex.gmcplugins.access.velocity;
+
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.velocitypowered.api.event.player.ServerPreConnectEvent;
+import com.velocitypowered.api.event.player.ServerPostConnectEvent;
+import com.velocitypowered.api.event.proxy.ProxyShutdownEvent;
+import com.velocitypowered.api.command.CommandManager;
+import com.velocitypowered.api.command.CommandMeta;
+import com.velocitypowered.api.command.CommandSource;
+import com.velocitypowered.api.command.SimpleCommand;
+import com.velocitypowered.api.event.proxy.ProxyInitializeEvent;
+import com.velocitypowered.api.plugin.PluginContainer;
+import com.velocitypowered.api.plugin.PluginManager;
+import com.velocitypowered.api.proxy.Player;
+import com.velocitypowered.api.proxy.ConnectionRequestBuilder;
+import com.velocitypowered.api.proxy.ServerConnection;
+import com.velocitypowered.api.proxy.ProxyServer;
+import com.velocitypowered.api.proxy.config.ProxyConfig;
+import com.velocitypowered.api.proxy.server.RegisteredServer;
+import com.velocitypowered.api.proxy.server.ServerInfo;
+import com.velocitypowered.api.scheduler.Scheduler;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.lang.reflect.Proxy;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.Map;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.slf4j.Logger;
+import xyz.gortex.gmcplugins.access.velocity.api.VerifiedProfileProvider;
+
+class AccessVelocityPluginTest {
+    private static final UUID PROFILE = UUID.fromString("7de52717-90b7-46db-b99e-8f1571982568");
+    private static final String CONFIG = """
+            enabled=true
+            protected-servers=survival
+            grant.1=7de52717-90b7-46db-b99e-8f1571982568,survival,2000-01-01T00:00:00Z,9999-01-01T00:00:00Z
+            """;
+
+    @TempDir
+    Path folder;
+
+    @Test
+    void defaultConfigAllowsConnectionsUntilEnabled() throws Exception {
+        var plugin = initialize(true);
+        assertTrue(Files.readString(folder.resolve("access.properties")).contains("enabled=false"));
+        assertTrue(connect(plugin, "survival", false));
+    }
+
+    @Test
+    void usesFinalDestinationAndRequiresVerifiedProfile() throws Exception {
+        Files.writeString(folder.resolve("access.properties"), CONFIG);
+        var plugin = initialize(true);
+        assertTrue(connect(plugin, "survival", true));
+        assertFalse(connect(plugin, "survival", false));
+        assertTrue(connect(plugin, "lobby", false));
+        assertFalse(connect(initialize(false), "survival", true));
+
+        var denied = event(false);
+        denied.setResult(ServerPreConnectEvent.ServerResult.denied());
+        plugin.checkAccess(denied);
+        assertFalse(denied.getResult().isAllowed());
+    }
+
+    @Test
+    void acceptsOnlyTheConfiguredProviderForOfflineSessions() throws Exception {
+        Files.writeString(folder.resolve("access.properties"), CONFIG + "identity-provider=verified-auth\n");
+        UUID offlineUuid = UUID.randomUUID();
+        var unverified = event(false, offlineUuid);
+        unverified.setResult(ServerPreConnectEvent.ServerResult.allowed(server("survival")));
+        var authenticated = initialize(false, (VerifiedProfileProvider) session ->
+                session == unverified.getPlayer() ? Optional.of(PROFILE) : Optional.empty());
+        authenticated.checkAccess(unverified);
+        assertTrue(unverified.getResult().isAllowed());
+        assertFalse(connect(authenticated, "survival", false));
+
+        var missing = initialize(false);
+        assertFalse(connect(missing, "survival", false));
+        assertTrue(connect(missing, "lobby", false));
+        var failure = initialize(false, (VerifiedProfileProvider) session -> {
+            throw new IllegalStateException("unavailable");
+        });
+        assertFalse(connect(failure, "survival", false));
+        assertFalse(connect(failure, "survival", false));
+    }
+
+    @Test
+    void failsClosedWhenConfigurationIsMalformed() throws Exception {
+        Files.writeString(folder.resolve("access.properties"), "enabled=true\nprotected-servers=missing\n");
+        var plugin = initialize(true);
+        assertFalse(connect(plugin, "lobby", true));
+        assertFalse(connect(plugin, "survival", true));
+    }
+
+    @Test
+    void deniesExpiredGrantAndRejectsAmbiguousInputs() throws Exception {
+        var policy = read(CONFIG);
+        assertFalse(policy.permits("survival", PROFILE, Instant.parse("9999-01-01T00:00:00Z")));
+        assertFalse(policy.permits("survival", UUID.randomUUID(), Instant.now()));
+        assertThrows(IllegalArgumentException.class, () -> read(CONFIG + "enabled=false\n"));
+        assertThrows(IllegalArgumentException.class, () -> read(CONFIG + "grant.bad=invalid\n"));
+        assertThrows(IllegalArgumentException.class, () -> read(CONFIG + "identity-provider=bad id\n"));
+        assertThrows(IllegalArgumentException.class, () -> read(CONFIG + "entry-server=survival\n"));
+        assertThrows(IllegalArgumentException.class, () -> read(CONFIG + "revoke-timeout-seconds=0\n"));
+        assertThrows(IllegalArgumentException.class, () -> read(CONFIG + "grant.2=short\n"));
+        assertThrows(IllegalArgumentException.class, () -> read(CONFIG + "grant.2=1-1-1-1-1,survival,now,later\n"));
+        assertThrows(IllegalArgumentException.class, () -> read("x".repeat(256 * 1024 + 1)));
+        assertThrows(IllegalArgumentException.class, () -> read(""));
+    }
+
+    @Test
+    void reloadRetainsInvalidPolicyAndTransfersRevokedSessions() throws Exception {
+        var fixture = new RevocationFixture(true);
+        fixture.command("invalid", true);
+        fixture.command("reload", false);
+        assertTrue(fixture.scheduled.get() == null);
+        Files.writeString(folder.resolve("access.properties"), CONFIG + "entry-server=survival\n");
+        fixture.command("reload", true);
+        fixture.command("reload", true);
+        fixture.runReload();
+        assertTrue(connect(fixture.plugin, "survival", true));
+        assertFalse(fixture.requested.get());
+
+        Files.writeString(folder.resolve("access.properties"), CONFIG.substring(0, CONFIG.indexOf("grant.1"))
+                + "entry-server=lobby\n");
+        fixture.command("reload", true);
+        fixture.runReload();
+        assertFalse(connect(fixture.plugin, "survival", true));
+        assertTrue(fixture.requested.get());
+        fixture.plugin.checkConnected(new ServerPostConnectEvent(fixture.player, fixture.survival));
+        fixture.current.set(fixture.lobbyConnection);
+        fixture.result.complete(fake(ConnectionRequestBuilder.Result.class, Map.of("isSuccessful", true)));
+        assertFalse(fixture.disconnected.get());
+    }
+
+    @Test
+    void disconnectsWhenTransferFailsOrThereIsNoEntryServer() throws Exception {
+        var fixture = new RevocationFixture(true);
+        Files.writeString(folder.resolve("access.properties"), CONFIG.substring(0, CONFIG.indexOf("grant.1"))
+                + "entry-server=lobby\n");
+        fixture.command("reload", true);
+        fixture.runReload();
+        assertTrue(fixture.requested.get());
+        fixture.result.completeExceptionally(new IOException("unavailable"));
+        assertTrue(fixture.disconnected.get());
+
+        var withoutFallback = new RevocationFixture(false);
+        Files.writeString(folder.resolve("access.properties"), CONFIG.substring(0, CONFIG.indexOf("grant.1")));
+        withoutFallback.command("reload", true);
+        withoutFallback.runReload();
+        assertTrue(withoutFallback.disconnected.get());
+        withoutFallback.plugin.shutdown(new ProxyShutdownEvent());
+        withoutFallback.command("reload", true);
+        assertTrue(withoutFallback.scheduled.get() == null);
+    }
+
+    @Test
+    void transferFailureDoesNotDisconnectWhenAccessWasRestored() throws Exception {
+        var fixture = new RevocationFixture(true);
+        Files.writeString(folder.resolve("access.properties"), CONFIG.substring(0, CONFIG.indexOf("grant.1"))
+                + "entry-server=lobby\n");
+        fixture.command("reload", true);
+        fixture.runReload();
+        assertTrue(fixture.requested.get());
+        Files.writeString(folder.resolve("access.properties"), CONFIG);
+        fixture.command("reload", true);
+        fixture.runReload();
+        fixture.result.completeExceptionally(new IOException("unavailable"));
+        assertFalse(fixture.disconnected.get());
+    }
+
+    private final class RevocationFixture {
+        final RegisteredServer survival = server("survival");
+        final RegisteredServer lobby = server("lobby");
+        final ServerConnection lobbyConnection = fake(ServerConnection.class, Map.of("getServerInfo", lobby.getServerInfo()));
+        final AtomicReference<ServerConnection> current = new AtomicReference<>(
+                fake(ServerConnection.class, Map.of("getServerInfo", survival.getServerInfo())));
+        final AtomicReference<SimpleCommand> command = new AtomicReference<>();
+        final AtomicReference<Runnable> scheduled = new AtomicReference<>();
+        final AtomicBoolean disconnected = new AtomicBoolean();
+        final AtomicBoolean requested = new AtomicBoolean();
+        final CompletableFuture<ConnectionRequestBuilder.Result> result = new CompletableFuture<>();
+        final Player player = Player.class.cast(Proxy.newProxyInstance(Player.class.getClassLoader(),
+                new Class<?>[] {Player.class}, (instance, method, args) -> switch (method.getName()) {
+                    case "getCurrentServer" -> Optional.of(current.get());
+                    case "getUniqueId" -> PROFILE;
+                    case "isOnlineMode" -> true;
+                    case "hashCode" -> System.identityHashCode(instance);
+                    case "equals" -> instance == args[0];
+                    case "disconnect" -> {
+                        disconnected.set(true);
+                        yield null;
+                    }
+                    case "createConnectionRequest" -> {
+                        requested.set(true);
+                        yield fake(ConnectionRequestBuilder.class, Map.of("connect", result));
+                    }
+                    default -> null;
+                }));
+        final AccessVelocityPlugin plugin;
+
+        RevocationFixture(boolean available) throws IOException {
+            Files.writeString(folder.resolve("access.properties"), CONFIG + "entry-server=lobby\n");
+            Scheduler scheduler = Scheduler.class.cast(Proxy.newProxyInstance(Scheduler.class.getClassLoader(),
+                    new Class<?>[] {Scheduler.class}, (instance, method, args) -> {
+                        scheduled.set((Runnable) args[1]);
+                        return fake(Scheduler.TaskBuilder.class, Map.of());
+                    }));
+            ProxyServer proxy = fake(ProxyServer.class, Map.of("getConfiguration", onlineConfig(true),
+                    "getAllPlayers", List.of(player), "getCommandManager", commands(command), "getScheduler", scheduler,
+                    "getServer", available ? Optional.of(lobby) : Optional.empty()));
+            plugin = new AccessVelocityPlugin(proxy, fake(Logger.class, Map.of()), folder);
+            plugin.initialize(new ProxyInitializeEvent());
+        }
+
+        void command(String value, boolean allowed) {
+            var source = fake(CommandSource.class, Map.of("hasPermission", allowed));
+            command.get().execute(fake(SimpleCommand.Invocation.class,
+                    Map.of("source", source, "arguments", new String[] {value})));
+        }
+
+        void runReload() {
+            scheduled.getAndSet(null).run();
+        }
+    }
+
+    private static AccessPolicy read(String configuration) throws Exception {
+        return AccessPolicy.read(new ByteArrayInputStream(configuration.getBytes(StandardCharsets.UTF_8)),
+                Set.of("lobby", "survival"));
+    }
+
+    private AccessVelocityPlugin initialize(boolean online) {
+        return initialize(online, null);
+    }
+
+    private AccessVelocityPlugin initialize(boolean online, Object provider) {
+        ProxyConfig config = onlineConfig(online);
+        var container = fake(PluginContainer.class, Map.of("getInstance", Optional.ofNullable(provider)));
+        var manager = fake(PluginManager.class, Map.of("getPlugin",
+                provider == null ? Optional.empty() : Optional.of(container)));
+        ProxyServer proxy = fake(ProxyServer.class, Map.of("getConfiguration", config, "getPluginManager", manager,
+                "getCommandManager", commands(new AtomicReference<>())));
+        var plugin = new AccessVelocityPlugin(proxy, fake(Logger.class, Map.of()), folder);
+        plugin.initialize(new ProxyInitializeEvent());
+        return plugin;
+    }
+
+    private static ProxyConfig onlineConfig(boolean online) {
+        return fake(ProxyConfig.class, Map.of("isOnlineMode", online, "getServers",
+                Map.of("lobby", "127.0.0.1:25566", "survival", "127.0.0.1:25567")));
+    }
+
+    private static CommandManager commands(AtomicReference<SimpleCommand> command) {
+        var meta = fake(CommandMeta.class, Map.of());
+        var builder = CommandMeta.Builder.class.cast(Proxy.newProxyInstance(CommandMeta.Builder.class.getClassLoader(),
+                new Class<?>[] {CommandMeta.Builder.class}, (instance, method, args) ->
+                        "build".equals(method.getName()) ? meta : instance));
+        return CommandManager.class.cast(Proxy.newProxyInstance(CommandManager.class.getClassLoader(),
+                new Class<?>[] {CommandManager.class}, (instance, method, args) -> {
+                    if ("metaBuilder".equals(method.getName())) {
+                        return builder;
+                    }
+                    command.set((SimpleCommand) args[1]);
+                    return null;
+                }));
+    }
+
+    private static boolean connect(AccessVelocityPlugin plugin, String server, boolean verified) {
+        var event = event(verified);
+        event.setResult(ServerPreConnectEvent.ServerResult.allowed(server(server)));
+        plugin.checkAccess(event);
+        return event.getResult().isAllowed();
+    }
+
+    private static ServerPreConnectEvent event(boolean verified) {
+        return event(verified, PROFILE);
+    }
+
+    private static ServerPreConnectEvent event(boolean verified, UUID uuid) {
+        Player player = fake(Player.class, Map.of("isOnlineMode", verified, "getUniqueId", uuid,
+                "getCurrentServer", Optional.empty()));
+        return new ServerPreConnectEvent(player, server("lobby"));
+    }
+
+    private static RegisteredServer server(String name) {
+        var info = new ServerInfo(name, InetSocketAddress.createUnresolved("localhost", 25565));
+        return fake(RegisteredServer.class, Map.of("getServerInfo", info));
+    }
+
+    private static <T> T fake(Class<T> type, Map<String, Object> responses) {
+        return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {type},
+                (instance, method, args) -> responses.get(method.getName())));
+    }
+}

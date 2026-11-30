@@ -1,0 +1,17 @@
+{
+  "id": "g-access",
+  "name": "G-Access",
+  "version": "${pluginVersion}",
+  "description": "Управление допуском на серверы за Velocity",
+  "url": "https://g-world.fun",
+  "authors": [
+    "gortex"
+  ],
+  "dependencies": [
+    {
+      "id": "g-core",
+      "optional": false
+    }
+  ],
+  "main": "xyz.gortex.gmcplugins.access.velocity.AccessVelocityPlugin"
+}

@@ -131,6 +131,19 @@ class AccessVelocityPluginTest {
     }
 
     @Test
+    void deniesOverrideGrantsOnlyDuringTheirIntervalAndRejectMalformedRules() throws Exception {
+        String deny = "deny.1=" + PROFILE + ",survival,2026-12-01T01:00:00Z,2026-12-01T02:00:00Z,Operator,Maintenance\n";
+        var policy = read(CONFIG + deny);
+        assertTrue(policy.permits("survival", PROFILE, Instant.parse("2026-12-01T00:59:59Z")));
+        assertFalse(policy.permits("survival", PROFILE, Instant.parse("2026-12-01T01:00:00Z")));
+        assertTrue(policy.permits("survival", PROFILE, Instant.parse("2026-12-01T02:00:00Z")));
+        assertTrue(policy.permits("lobby", PROFILE, Instant.parse("2026-12-01T01:30:00Z")));
+        assertThrows(IllegalArgumentException.class, () -> read(CONFIG + deny + deny.replace("deny.1", "deny.2")));
+        assertThrows(IllegalArgumentException.class, () -> read(CONFIG + deny.replace(",Operator,", ",,")));
+        assertThrows(IllegalArgumentException.class, () -> read(CONFIG + deny.replace(",survival,", ",lobby,")));
+    }
+
+    @Test
     void expiresAnActiveSessionWithoutReloadAndCancelsChecksOnShutdown() throws Exception {
         var fixture = new RevocationFixture(true);
         fixture.periodic.get().run();

@@ -326,26 +326,23 @@ public final class AccessVelocityPlugin {
         }
         var entry = snapshot.policy().entryServer();
         try {
-            var fallback = entry.isEmpty() ? Optional.<RegisteredServer>empty()
-                    : proxy.getServer(entry);
+            var fallback = entry.isEmpty() ? Optional.<RegisteredServer>empty() : proxy.getServer(entry);
             if (fallback.isPresent()) {
                 player.createConnectionRequest(fallback.get()).connect()
                         .orTimeout(snapshot.policy().revokeTimeoutSeconds(), TimeUnit.SECONDS)
-                        .whenComplete((result, failure) ->
-                                finishTransfer(player, snapshot,
-                                        failure == null && result != null && result.isSuccessful()));
+                        .whenComplete((result, failure) -> finishTransfer(player));
                 return;
             }
         } catch (RuntimeException failure) {
             logger.warn("G-Access: не удалось начать переход на сервер входа.");
         }
-        finishTransfer(player, snapshot, false);
+        finishTransfer(player);
     }
 
-    private void finishTransfer(Player player, ActiveAccess attemptedPolicy, boolean moved) {
+    private void finishTransfer(Player player) {
         ActiveAccess current = active;
         try {
-            if (!stopping && (!moved || current != attemptedPolicy) && denied(current, player)) {
+            if (!stopping && denied(current, player)) {
                 player.disconnect(Component.text("Допуск к серверу отозван."));
             }
         } finally {

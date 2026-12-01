@@ -204,6 +204,16 @@ class AccessVelocityPluginTest {
     }
 
     @Test
+    void disconnectsIfSuccessfulTransferStillLeavesPlayerOnDeniedServer() throws Exception {
+        var fixture = new RevocationFixture(true);
+        fixture.now.set(Instant.parse("9999-01-01T00:00:00Z"));
+        fixture.periodic.get().run();
+        assertTrue(fixture.requested.get());
+        fixture.result.complete(fake(ConnectionRequestBuilder.Result.class, Map.of("isSuccessful", true)));
+        assertTrue(fixture.disconnected.get());
+    }
+
+    @Test
     void transferFailureDoesNotDisconnectWhenAccessWasRestored() throws Exception {
         var fixture = new RevocationFixture(true);
         Files.writeString(folder.resolve("access.properties"), CONFIG.substring(0, CONFIG.indexOf("grant.1"))

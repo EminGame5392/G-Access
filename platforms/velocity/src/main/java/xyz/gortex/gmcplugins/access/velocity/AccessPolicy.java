@@ -18,7 +18,7 @@ import xyz.gortex.gmcplugins.access.common.AccessGrant;
 
 record AccessPolicy(Set<String> protectedServers, AccessDirectory directory, AccessDirectory deniedProfiles,
                     boolean deniedAll, String providerId,
-                    String entryServer, int revokeTimeoutSeconds) {
+                    String entryServer, int revokeTimeoutSeconds, boolean invitationsEnabled) {
     static final String VELOCITY_PROVIDER = "velocity";
     private static final int DEFAULT_REVOKE_TIMEOUT = 5;
     static final AccessPolicy DENIED =
@@ -30,7 +30,7 @@ record AccessPolicy(Set<String> protectedServers, AccessDirectory directory, Acc
 
     private static AccessPolicy unmanaged(boolean deniedAll) {
         return new AccessPolicy(Set.of(), new AccessDirectory(1), new AccessDirectory(1),
-                deniedAll, VELOCITY_PROVIDER, "", DEFAULT_REVOKE_TIMEOUT);
+                deniedAll, VELOCITY_PROVIDER, "", DEFAULT_REVOKE_TIMEOUT, false);
     }
 
     static AccessPolicy read(InputStream input, Set<String> registeredServers) throws IOException {
@@ -78,12 +78,21 @@ record AccessPolicy(Set<String> protectedServers, AccessDirectory directory, Acc
         if (timeout < 1 || timeout > 30) {
             throw new IllegalArgumentException("Таймаут перевода должен быть от 1 до 30 секунд.");
         }
+        String invitationSetting = properties.getProperty("invitations-enabled", "false").strip();
+        if (!"true".equals(invitationSetting) && !"false".equals(invitationSetting)) {
+            throw new IllegalArgumentException("Для invitations-enabled требуется true или false.");
+        }
+        boolean invitations = "true".equals(invitationSetting);
+        if (invitations && entryServer.isEmpty()) {
+            throw new IllegalArgumentException("Для приглашений нужен сервер входа.");
+        }
 
         var grants = new ArrayList<AccessGrant>();
         var denies = new ArrayList<AccessGrant>();
         for (String key : properties.stringPropertyNames()) {
             if (key.equals("enabled") || key.equals("protected-servers") || key.equals("identity-provider")
-                    || key.equals("entry-server") || key.equals("revoke-timeout-seconds")) {
+                    || key.equals("entry-server") || key.equals("revoke-timeout-seconds")
+                    || key.equals("invitations-enabled")) {
                 continue;
             }
             if (grants.size() + denies.size() == MAX_GRANTS) {
@@ -112,7 +121,7 @@ record AccessPolicy(Set<String> protectedServers, AccessDirectory directory, Acc
         var deniedProfiles = new AccessDirectory(MAX_GRANTS);
         deniedProfiles.replace(denies);
         return new AccessPolicy(Set.copyOf(protectedServers), directory, deniedProfiles,
-                false, provider, entryServer, timeout);
+                false, provider, entryServer, timeout, invitations);
     }
 
     private static AccessGrant interval(String[] fields, Set<String> protectedServers) {
@@ -135,6 +144,11 @@ record AccessPolicy(Set<String> protectedServers, AccessDirectory directory, Acc
     boolean permits(String server, UUID profile, Instant now) {
         return !deniedAll && (!protectedServers.contains(server)
                 || (!deniedProfiles.permits(profile, server, now) && directory.permits(profile, server, now)));
+    }
+
+    boolean eligibleForInvitation(String server, UUID profile, Instant now) {
+        return invitationsEnabled && !deniedAll && profile != null && protectedServers.contains(server)
+                && !deniedProfiles.permits(profile, server, now);
     }
 
 }

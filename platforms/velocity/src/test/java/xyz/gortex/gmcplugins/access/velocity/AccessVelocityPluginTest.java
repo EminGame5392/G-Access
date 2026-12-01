@@ -218,6 +218,42 @@ class AccessVelocityPluginTest {
         assertFalse(fixture.disconnected.get());
     }
 
+    @Test
+    void acceptsInvitationOnlyFromVerifiedLobbyAndRevokesItsGrant() throws Exception {
+        var fixture = new RevocationFixture(true, false);
+        assertFalse(connect(fixture.plugin, "survival", true));
+        fixture.playerCommand("invite", "survival", "60", "300", "1", PROFILE.toString());
+        fixture.runReload();
+        String[] result = fixture.message.get().split(" ");
+        String id = result[1].substring(0, result[1].length() - 1);
+        String code = result[3];
+        fixture.playerCommand("redeem", code);
+        fixture.runReload();
+        assertFalse(connect(fixture.plugin, "survival", true));
+        fixture.current.set(fixture.lobbyConnection);
+        fixture.playerCommand("redeem", code);
+        fixture.runReload();
+        assertTrue(connect(fixture.plugin, "survival", true));
+        fixture.playerCommand("redeem", code);
+        fixture.runReload();
+        assertTrue(fixture.message.get().contains("недоступно"));
+        fixture.playerCommand("revoke", id);
+        fixture.runReload();
+        assertFalse(connect(fixture.plugin, "survival", true));
+    }
+
+    @Test
+    void refusesToEnableInvitationsWhenProxyLogsCommands() throws Exception {
+        var fixture = new RevocationFixture(true, true);
+        fixture.playerCommand("redeem", "secret");
+        assertTrue(fixture.scheduled.get() == null);
+        assertFalse(connect(fixture.plugin, "lobby", true));
+    }
+
+    public interface CommandLogConfig extends ProxyConfig {
+        boolean isLogCommandExecutions();
+    }
+
     private final class RevocationFixture {
         final RegisteredServer survival = server("survival");
         final RegisteredServer lobby = server("lobby");
@@ -231,12 +267,17 @@ class AccessVelocityPluginTest {
         final AtomicReference<Instant> now = new AtomicReference<>(Instant.parse("2026-12-01T00:00:00Z"));
         final AtomicBoolean disconnected = new AtomicBoolean();
         final AtomicBoolean requested = new AtomicBoolean();
+        final AtomicReference<String> message = new AtomicReference<>();
         final CompletableFuture<ConnectionRequestBuilder.Result> result = new CompletableFuture<>();
         final Player player = Player.class.cast(Proxy.newProxyInstance(Player.class.getClassLoader(),
                 new Class<?>[] {Player.class}, (instance, method, args) -> switch (method.getName()) {
                     case "getCurrentServer" -> Optional.of(current.get());
                     case "getUniqueId" -> PROFILE;
-                    case "isOnlineMode" -> true;
+                    case "isOnlineMode", "isActive", "hasPermission" -> true;
+                    case "sendMessage" -> {
+                        message.set(((net.kyori.adventure.text.TextComponent) args[0]).content());
+                        yield null;
+                    }
                     case "hashCode" -> System.identityHashCode(instance);
                     case "equals" -> instance == args[0];
                     case "disconnect" -> {
@@ -252,9 +293,18 @@ class AccessVelocityPluginTest {
         final AccessVelocityPlugin plugin;
 
         RevocationFixture(boolean available) throws IOException {
-            Files.writeString(folder.resolve("access.properties"), CONFIG + "entry-server=lobby\n");
+            this(available, null);
+        }
+
+        RevocationFixture(boolean available, Boolean logCommands) throws IOException {
+            String configuration = logCommands == null ? CONFIG : CONFIG.substring(0, CONFIG.indexOf("grant.1"))
+                    + "invitations-enabled=true\n";
+            Files.writeString(folder.resolve("access.properties"), configuration + "entry-server=lobby\n");
             Scheduler scheduler = scheduler(scheduled, periodic, cancelled);
-            ProxyServer proxy = fake(ProxyServer.class, Map.of("getConfiguration", onlineConfig(true),
+            ProxyConfig config = logCommands == null ? onlineConfig(true) : fake(CommandLogConfig.class,
+                    Map.of("isOnlineMode", true, "isLogCommandExecutions", logCommands,
+                            "getServers", onlineConfig(true).getServers()));
+            ProxyServer proxy = fake(ProxyServer.class, Map.of("getConfiguration", config,
                     "getAllPlayers", List.of(player), "getCommandManager", commands(command), "getScheduler", scheduler,
                     "getServer", available ? Optional.of(lobby) : Optional.empty()));
             Clock clock = new Clock() {
@@ -270,6 +320,11 @@ class AccessVelocityPluginTest {
             var source = fake(CommandSource.class, Map.of("hasPermission", allowed));
             command.get().execute(fake(SimpleCommand.Invocation.class,
                     Map.of("source", source, "arguments", new String[] {value})));
+        }
+
+        void playerCommand(String... value) {
+            command.get().execute(fake(SimpleCommand.Invocation.class,
+                    Map.of("source", player, "arguments", value)));
         }
 
         void runReload() {

@@ -24,6 +24,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.DateTimeException;
 import java.time.Clock;
+import java.time.Instant;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -46,6 +49,8 @@ public final class AccessVelocityPlugin {
     private ScheduledTask sessionChecks;
     private volatile boolean stopping;
     private volatile ActiveAccess active = new ActiveAccess(AccessPolicy.DENIED, player -> Optional.empty());
+    private volatile InvitationStore invitations;
+    private final Map<UUID, Long> lastAttempt = new HashMap<>();
 
     @Inject
     public AccessVelocityPlugin(ProxyServer proxy, Logger logger, @DataDirectory Path dataDirectory) {
@@ -71,6 +76,7 @@ public final class AccessVelocityPlugin {
             }
 
             active = readConfiguration(config);
+            loadInvitations(active.policy());
             AccessPolicy policy = active.policy();
             if (policy.protectedServers().isEmpty()) {
                 logger.info("G-Access: ограничения выключены.");
@@ -90,14 +96,15 @@ public final class AccessVelocityPlugin {
         var commands = proxy.getCommandManager();
         commands.register(commands.metaBuilder("gaccess").plugin(this).build(), new SimpleCommand() {
             @Override
-            public boolean hasPermission(Invocation invocation) {
-                return invocation.source().hasPermission("gaccess.admin");
-            }
-
-            @Override
             public void execute(Invocation invocation) {
                 var source = invocation.source();
-                if (!hasPermission(invocation)) {
+                String[] args = invocation.arguments();
+                if (args.length > 0 && ("redeem".equalsIgnoreCase(args[0]) || "invite".equalsIgnoreCase(args[0])
+                        || "revoke".equalsIgnoreCase(args[0]))) {
+                    invitationCommand(source, args);
+                    return;
+                }
+                if (!source.hasPermission("gaccess.admin")) {
                     return;
                 }
                 if (invocation.arguments().length != 1 || !"reload".equalsIgnoreCase(invocation.arguments()[0])) {
@@ -123,6 +130,102 @@ public final class AccessVelocityPlugin {
         });
     }
 
+    private void loadInvitations(AccessPolicy policy) throws IOException {
+        if (!policy.invitationsEnabled() || invitations != null) {
+            return;
+        }
+        try {
+            Object config = proxy.getConfiguration();
+            if (!Boolean.FALSE.equals(config.getClass().getMethod("isLogCommandExecutions").invoke(config))) {
+                throw new IOException("Отключите log-command-executions для команд с кодами приглашений.");
+            }
+        } catch (ReflectiveOperationException unknown) {
+            throw new IOException("Не удалось подтвердить, что Velocity не журналирует команды.", unknown);
+        }
+        invitations = new InvitationStore(dataDirectory.resolve("invitations.tsv"));
+    }
+
+    private void invitationCommand(com.velocitypowered.api.command.CommandSource source, String[] args) {
+        if (!active.policy().invitationsEnabled() || invitations == null || stopping) {
+            return;
+        }
+        boolean redeem = "redeem".equalsIgnoreCase(args[0]);
+        if (redeem ? !(source instanceof Player) || args.length != 2
+                : !source.hasPermission("gaccess.invite")) {
+            return;
+        }
+        if (!reloading.compareAndSet(false, true)) {
+            source.sendMessage(Component.text("G-Access: повторите попытку позже."));
+            return;
+        }
+        try {
+            proxy.getScheduler().buildTask(this, () -> {
+                try {
+                    if (!stopping) {
+                        processInvitation(source, args, redeem);
+                    }
+                } catch (IOException failure) {
+                    logger.warn("G-Access: запись приглашения не подтверждена.");
+                    source.sendMessage(Component.text("Хранилище приглашений недоступно."));
+                } catch (IllegalArgumentException failure) {
+                    source.sendMessage(Component.text("Некорректные параметры приглашения."));
+                } finally {
+                    reloading.set(false);
+                }
+            }).schedule();
+        } catch (RuntimeException failure) {
+            reloading.set(false);
+            source.sendMessage(Component.text("G-Access: повторите попытку позже."));
+        }
+    }
+
+    private void processInvitation(com.velocitypowered.api.command.CommandSource source, String[] args, boolean redeem)
+            throws IOException {
+        ActiveAccess rules = active;
+        Instant now = clock.instant();
+        if (redeem) {
+            Player player = (Player) source;
+            boolean inLobby = player.isActive() && player.getCurrentServer().map(connection ->
+                    connection.getServerInfo().getName().equals(rules.policy().entryServer())).orElse(false);
+            UUID profile = inLobby ? verifiedProfile(rules.provider(), player) : null;
+            boolean accepted = profile != null && canAttempt(profile)
+                    && invitations.redeem(args[1], profile, now.getEpochSecond(),
+                            server -> rules.policy().eligibleForInvitation(server, profile, now));
+            source.sendMessage(Component.text(accepted ? "Приглашение принято." : "Приглашение недоступно."));
+        } else if ("revoke".equalsIgnoreCase(args[0]) && args.length == 2) {
+            boolean removed = invitations.revoke(UUID.fromString(args[1]), now.getEpochSecond());
+            source.sendMessage(Component.text(removed ? "Приглашение отозвано." : "Приглашение не найдено."));
+            if (removed) {
+                checkSessions();
+            }
+        } else if ("invite".equalsIgnoreCase(args[0]) && source instanceof Player
+                && (args.length == 5 || args.length == 6) && rules.policy().protectedServers().contains(args[1])) {
+            var issued = invitations.issue(args[1], Long.parseLong(args[2]), Long.parseLong(args[3]),
+                    Integer.parseInt(args[4]), args.length == 6 ? UUID.fromString(args[5]) : null,
+                    now.getEpochSecond());
+            source.sendMessage(Component.text("ID: " + issued.id() + ". Код: " + issued.code()));
+            logger.info("G-Access: создано приглашение {}.", issued.id());
+        } else {
+            source.sendMessage(Component.text("/gaccess invite <сервер> <срок-кода> <срок-допуска> <число> [UUID]"));
+        }
+    }
+
+    private boolean canAttempt(UUID profile) {
+        long now = System.nanoTime();
+        Long previous = lastAttempt.get(profile);
+        if (previous != null && now - previous < TimeUnit.SECONDS.toNanos(2)) {
+            return false;
+        }
+        if (lastAttempt.size() >= 4096) {
+            lastAttempt.values().removeIf(t -> now - t >= TimeUnit.SECONDS.toNanos(2));
+            if (lastAttempt.size() >= 4096) {
+                return false;
+            }
+        }
+        lastAttempt.put(profile, now);
+        return true;
+    }
+
     private ActiveAccess readConfiguration(Path config) throws IOException {
         try (InputStream input = Files.newInputStream(config)) {
             AccessPolicy policy = AccessPolicy.read(input, proxy.getConfiguration().getServers().keySet());
@@ -135,6 +238,7 @@ public final class AccessVelocityPlugin {
         try {
             try {
                 next = readConfiguration(dataDirectory.resolve("access.properties"));
+                loadInvitations(next.policy());
             } catch (IOException | IllegalArgumentException | DateTimeException failure) {
                 logger.warn("G-Access: некорректная конфигурация, прежние допуски сохранены.");
                 return false;
@@ -199,7 +303,11 @@ public final class AccessVelocityPlugin {
     private boolean permits(ActiveAccess snapshot, String server, Player player) {
         UUID verified = snapshot.policy().protectedServers().contains(server)
                 ? verifiedProfile(snapshot.provider(), player) : null;
-        return snapshot.policy().permits(server, verified, clock.instant());
+        Instant now = clock.instant();
+        InvitationStore store = invitations;
+        return snapshot.policy().permits(server, verified, now)
+                || (store != null && snapshot.policy().eligibleForInvitation(server, verified, now)
+                    && store.permits(verified, server, now.getEpochSecond()));
     }
 
     private boolean denied(ActiveAccess snapshot, Player player) {

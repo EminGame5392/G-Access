@@ -17,12 +17,13 @@ import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.api.proxy.ProxyServer;
 import com.velocitypowered.api.proxy.ServerConnection;
 import com.velocitypowered.api.proxy.server.RegisteredServer;
+import com.velocitypowered.api.scheduler.ScheduledTask;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.DateTimeException;
-import java.time.Instant;
+import java.time.Clock;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -38,17 +39,24 @@ public final class AccessVelocityPlugin {
     private final ProxyServer proxy;
     private final Logger logger;
     private final Path dataDirectory;
+    private final Clock clock;
     private final AtomicBoolean providerFailureLogged = new AtomicBoolean();
     private final AtomicBoolean reloading = new AtomicBoolean();
     private final Set<Player> transfers = ConcurrentHashMap.newKeySet();
+    private ScheduledTask sessionChecks;
     private volatile boolean stopping;
     private volatile ActiveAccess active = new ActiveAccess(AccessPolicy.DENIED, player -> Optional.empty());
 
     @Inject
     public AccessVelocityPlugin(ProxyServer proxy, Logger logger, @DataDirectory Path dataDirectory) {
+        this(proxy, logger, dataDirectory, Clock.systemUTC());
+    }
+
+    AccessVelocityPlugin(ProxyServer proxy, Logger logger, Path dataDirectory, Clock clock) {
         this.proxy = proxy;
         this.logger = logger;
         this.dataDirectory = dataDirectory;
+        this.clock = clock;
     }
 
     @Subscribe
@@ -77,6 +85,8 @@ public final class AccessVelocityPlugin {
             logger.error("G-Access: конфигурация не загружена ({}). Переходы на все серверы закрыты.",
                     failure.getClass().getSimpleName());
         }
+        sessionChecks = proxy.getScheduler().buildTask(this, this::checkSessions)
+                .repeat(1, TimeUnit.SECONDS).schedule();
         var commands = proxy.getCommandManager();
         commands.register(commands.metaBuilder("gaccess").plugin(this).build(), new SimpleCommand() {
             @Override
@@ -133,7 +143,7 @@ public final class AccessVelocityPlugin {
                 return false;
             }
             active = next;
-            proxy.getAllPlayers().forEach(this::checkSession);
+            checkSessions();
             return true;
         } finally {
             reloading.set(false);
@@ -143,6 +153,16 @@ public final class AccessVelocityPlugin {
     @Subscribe
     public void shutdown(ProxyShutdownEvent event) {
         stopping = true;
+        if (sessionChecks != null) {
+            sessionChecks.cancel();
+        }
+    }
+
+    private void checkSessions() {
+        AccessPolicy policy = active.policy();
+        if (!stopping && (policy.deniedAll() || !policy.protectedServers().isEmpty())) {
+            proxy.getAllPlayers().forEach(this::checkSession);
+        }
     }
 
     private VerifiedProfileProvider resolveProvider(AccessPolicy policy) {
@@ -179,7 +199,7 @@ public final class AccessVelocityPlugin {
     private boolean permits(ActiveAccess snapshot, String server, Player player) {
         UUID verified = snapshot.policy().protectedServers().contains(server)
                 ? verifiedProfile(snapshot.provider(), player) : null;
-        return snapshot.policy().permits(server, verified, Instant.now());
+        return snapshot.policy().permits(server, verified, clock.instant());
     }
 
     private boolean denied(ActiveAccess snapshot, Player player) {
@@ -189,7 +209,11 @@ public final class AccessVelocityPlugin {
 
     private void checkSession(Player player) {
         ActiveAccess snapshot = active;
-        if (stopping || !denied(snapshot, player) || !transfers.add(player)) {
+        if (stopping || !transfers.add(player)) {
+            return;
+        }
+        if (!denied(snapshot, player)) {
+            transfers.remove(player);
             return;
         }
         var entry = snapshot.policy().entryServer();

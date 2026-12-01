@@ -26,6 +26,10 @@ import com.velocitypowered.api.proxy.config.ProxyConfig;
 import com.velocitypowered.api.proxy.server.RegisteredServer;
 import com.velocitypowered.api.proxy.server.ServerInfo;
 import com.velocitypowered.api.scheduler.Scheduler;
+import com.velocitypowered.api.scheduler.ScheduledTask;
+import java.time.Clock;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.lang.reflect.Proxy;
@@ -127,6 +131,20 @@ class AccessVelocityPluginTest {
     }
 
     @Test
+    void expiresAnActiveSessionWithoutReloadAndCancelsChecksOnShutdown() throws Exception {
+        var fixture = new RevocationFixture(true);
+        fixture.periodic.get().run();
+        assertFalse(fixture.requested.get());
+        fixture.now.set(Instant.parse("9999-01-01T00:00:00Z"));
+        fixture.periodic.get().run();
+        assertTrue(fixture.requested.get());
+        fixture.result.completeExceptionally(new IOException("unavailable"));
+        assertTrue(fixture.disconnected.get());
+        fixture.plugin.shutdown(new ProxyShutdownEvent());
+        assertTrue(fixture.cancelled.get());
+    }
+
+    @Test
     void reloadRetainsInvalidPolicyAndTransfersRevokedSessions() throws Exception {
         var fixture = new RevocationFixture(true);
         fixture.command("invalid", true);
@@ -195,6 +213,9 @@ class AccessVelocityPluginTest {
                 fake(ServerConnection.class, Map.of("getServerInfo", survival.getServerInfo())));
         final AtomicReference<SimpleCommand> command = new AtomicReference<>();
         final AtomicReference<Runnable> scheduled = new AtomicReference<>();
+        final AtomicReference<Runnable> periodic = new AtomicReference<>();
+        final AtomicBoolean cancelled = new AtomicBoolean();
+        final AtomicReference<Instant> now = new AtomicReference<>(Instant.parse("2026-12-01T00:00:00Z"));
         final AtomicBoolean disconnected = new AtomicBoolean();
         final AtomicBoolean requested = new AtomicBoolean();
         final CompletableFuture<ConnectionRequestBuilder.Result> result = new CompletableFuture<>();
@@ -219,15 +240,16 @@ class AccessVelocityPluginTest {
 
         RevocationFixture(boolean available) throws IOException {
             Files.writeString(folder.resolve("access.properties"), CONFIG + "entry-server=lobby\n");
-            Scheduler scheduler = Scheduler.class.cast(Proxy.newProxyInstance(Scheduler.class.getClassLoader(),
-                    new Class<?>[] {Scheduler.class}, (instance, method, args) -> {
-                        scheduled.set((Runnable) args[1]);
-                        return fake(Scheduler.TaskBuilder.class, Map.of());
-                    }));
+            Scheduler scheduler = scheduler(scheduled, periodic, cancelled);
             ProxyServer proxy = fake(ProxyServer.class, Map.of("getConfiguration", onlineConfig(true),
                     "getAllPlayers", List.of(player), "getCommandManager", commands(command), "getScheduler", scheduler,
                     "getServer", available ? Optional.of(lobby) : Optional.empty()));
-            plugin = new AccessVelocityPlugin(proxy, fake(Logger.class, Map.of()), folder);
+            Clock clock = new Clock() {
+                @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+                @Override public Clock withZone(ZoneId zone) { return Clock.fixed(instant(), zone); }
+                @Override public Instant instant() { return now.get(); }
+            };
+            plugin = new AccessVelocityPlugin(proxy, fake(Logger.class, Map.of()), folder, clock);
             plugin.initialize(new ProxyInitializeEvent());
         }
 
@@ -240,6 +262,32 @@ class AccessVelocityPluginTest {
         void runReload() {
             scheduled.getAndSet(null).run();
         }
+    }
+
+    private static Scheduler scheduler(AtomicReference<Runnable> once, AtomicReference<Runnable> periodic,
+                                       AtomicBoolean cancelled) {
+        ScheduledTask task = ScheduledTask.class.cast(Proxy.newProxyInstance(ScheduledTask.class.getClassLoader(),
+                new Class<?>[] {ScheduledTask.class}, (instance, method, args) -> {
+                    if ("cancel".equals(method.getName())) {
+                        cancelled.set(true);
+                    }
+                    return null;
+                }));
+        return Scheduler.class.cast(Proxy.newProxyInstance(Scheduler.class.getClassLoader(),
+                new Class<?>[] {Scheduler.class}, (instance, method, args) -> {
+                    Runnable action = (Runnable) args[1];
+                    return Proxy.newProxyInstance(Scheduler.TaskBuilder.class.getClassLoader(),
+                            new Class<?>[] {Scheduler.TaskBuilder.class}, (builder, operation, parameters) -> {
+                                if ("repeat".equals(operation.getName())) {
+                                    periodic.set(action);
+                                    return builder;
+                                }
+                                if (periodic.get() != action) {
+                                    once.set(action);
+                                }
+                                return task;
+                            });
+                }));
     }
 
     private static AccessPolicy read(String configuration) throws Exception {
@@ -257,7 +305,8 @@ class AccessVelocityPluginTest {
         var manager = fake(PluginManager.class, Map.of("getPlugin",
                 provider == null ? Optional.empty() : Optional.of(container)));
         ProxyServer proxy = fake(ProxyServer.class, Map.of("getConfiguration", config, "getPluginManager", manager,
-                "getCommandManager", commands(new AtomicReference<>())));
+                "getCommandManager", commands(new AtomicReference<>()), "getScheduler",
+                scheduler(new AtomicReference<>(), new AtomicReference<>(), new AtomicBoolean())));
         var plugin = new AccessVelocityPlugin(proxy, fake(Logger.class, Map.of()), folder);
         plugin.initialize(new ProxyInitializeEvent());
         return plugin;

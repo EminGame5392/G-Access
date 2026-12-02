@@ -39,6 +39,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.Map;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -250,6 +252,11 @@ class AccessVelocityPluginTest {
         fixture.playerCommand("revoke", id);
         fixture.runReload();
         assertFalse(connect(fixture.plugin, "survival", true));
+        assertTrue(fixture.audit.stream().anyMatch(line -> line.contains("action=issue") && line.contains(id)));
+        assertTrue(fixture.audit.stream().anyMatch(line -> line.contains("action=redeem") && line.contains(id)
+                && line.contains(PROFILE.toString())));
+        assertTrue(fixture.audit.stream().anyMatch(line -> line.contains("action=revoke") && line.contains(id)));
+        assertFalse(fixture.audit.stream().anyMatch(line -> line.contains(code)));
     }
 
     @Test
@@ -278,6 +285,7 @@ class AccessVelocityPluginTest {
         final AtomicBoolean disconnected = new AtomicBoolean();
         final AtomicBoolean requested = new AtomicBoolean();
         final AtomicReference<String> message = new AtomicReference<>();
+        final List<String> audit = new ArrayList<>();
         final CompletableFuture<ConnectionRequestBuilder.Result> result = new CompletableFuture<>();
         final Player player = Player.class.cast(Proxy.newProxyInstance(Player.class.getClassLoader(),
                 new Class<?>[] {Player.class}, (instance, method, args) -> switch (method.getName()) {
@@ -322,7 +330,14 @@ class AccessVelocityPluginTest {
                 @Override public Clock withZone(ZoneId zone) { return Clock.fixed(instant(), zone); }
                 @Override public Instant instant() { return now.get(); }
             };
-            plugin = new AccessVelocityPlugin(proxy, fake(Logger.class, Map.of()), folder, clock);
+            Logger logger = Logger.class.cast(Proxy.newProxyInstance(Logger.class.getClassLoader(),
+                    new Class<?>[] {Logger.class}, (instance, method, args) -> {
+                        if ("info".equals(method.getName())) {
+                            audit.add(Arrays.deepToString(args));
+                        }
+                        return null;
+                    }));
+            plugin = new AccessVelocityPlugin(proxy, logger, folder, clock);
             plugin.initialize(new ProxyInitializeEvent());
         }
 

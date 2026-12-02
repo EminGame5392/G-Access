@@ -28,14 +28,14 @@ class InvitationStoreTest {
         var issued = store.issue("survival", 60, 120, 2, profile, 100);
         assertFalse(Files.readString(file).contains(issued.code()));
         assertFalse(store.permits(profile, "survival", 101));
-        assertFalse(store.redeem("wrong", profile, 101, server -> true));
-        assertFalse(store.redeem(issued.code(), UUID.randomUUID(), 101, server -> true));
-        assertFalse(store.redeem(issued.code(), profile, 101, server -> false));
-        assertTrue(store.redeem(issued.code(), profile, 101, "survival"::equals));
+        assertFalse(store.redeem("wrong", profile, 101, server -> true).isPresent());
+        assertFalse(store.redeem(issued.code(), UUID.randomUUID(), 101, server -> true).isPresent());
+        assertFalse(store.redeem(issued.code(), profile, 101, server -> false).isPresent());
+        assertTrue(store.redeem(issued.code(), profile, 101, "survival"::equals).isPresent());
         var restarted = new InvitationStore(file);
         assertTrue(restarted.permits(profile, "survival", 101));
         assertFalse(restarted.permits(profile, "survival", 221));
-        assertFalse(restarted.redeem(issued.code(), profile, 102, server -> true));
+        assertFalse(restarted.redeem(issued.code(), profile, 102, server -> true).isPresent());
         assertFalse(restarted.revoke(UUID.randomUUID(), 103));
         assertTrue(restarted.revoke(issued.id(), 103));
         assertFalse(new InvitationStore(file).permits(profile, "survival", 104));
@@ -46,22 +46,22 @@ class InvitationStoreTest {
         Path file = home.resolve("invitations.tsv");
         var store = new InvitationStore(file);
         var expired = store.issue("survival", 1, 0, 1, null, 100);
-        assertFalse(store.redeem(expired.code(), UUID.randomUUID(), 101, server -> true));
+        assertFalse(store.redeem(expired.code(), UUID.randomUUID(), 101, server -> true).isPresent());
         var single = store.issue("survival", 0, 0, 1, null, 101);
         var start = new CountDownLatch(1);
         try (var pool = Executors.newFixedThreadPool(2)) {
             var first = pool.submit(() -> {
                 start.await();
-                return store.redeem(single.code(), UUID.randomUUID(), 102, server -> true);
+                return store.redeem(single.code(), UUID.randomUUID(), 102, server -> true).isPresent();
             });
             var second = pool.submit(() -> {
                 start.await();
-                return store.redeem(single.code(), UUID.randomUUID(), 102, server -> true);
+                return store.redeem(single.code(), UUID.randomUUID(), 102, server -> true).isPresent();
             });
             start.countDown();
             assertTrue(first.get() ^ second.get());
         }
-        assertFalse(new InvitationStore(file).redeem(single.code(), UUID.randomUUID(), 103, server -> true));
+        assertFalse(new InvitationStore(file).redeem(single.code(), UUID.randomUUID(), 103, server -> true).isPresent());
         assertThrows(IllegalArgumentException.class, () -> store.issue("survival", -1, 0, 1, null, 100));
         Files.writeString(file, "gaccess-invites-v1\nG\tmalformed");
         assertThrows(IOException.class, () -> new InvitationStore(file));

@@ -22,6 +22,7 @@ import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Predicate;
 
@@ -56,21 +57,22 @@ final class InvitationStore {
         return new Issued(id, code);
     }
 
-    synchronized boolean redeem(String code, UUID profile, long now, Predicate<String> eligible) throws IOException {
+    synchronized Optional<Redemption> redeem(String code, UUID profile, long now, Predicate<String> eligible)
+            throws IOException {
         if (!code.matches("[A-Za-z0-9_-]{32}")) {
-            return false;
+            return Optional.empty();
         }
         String key = digest(code);
         Map<String, Invite> invites = liveInvites(now);
         Invite invite = invites.get(key);
         if (invite == null || (invite.bound != null && !invite.bound.equals(profile))
                 || !eligible.test(invite.server)) {
-            return false;
+            return Optional.empty();
         }
         List<Grant> grants = liveGrants(now);
         if (grants.size() >= CAPACITY || grants.stream().anyMatch(grant ->
                 grant.id.equals(invite.id) && grant.profile.equals(profile))) {
-            return false;
+            return Optional.empty();
         }
         grants.add(new Grant(invite.id, invite.server, profile, expires(now, invite.grantSeconds)));
         if (invite.uses == 1) {
@@ -80,7 +82,7 @@ final class InvitationStore {
                     invite.grantSeconds, invite.uses - 1));
         }
         commit(new State(invites, grants));
-        return true;
+        return Optional.of(new Redemption(invite.id, invite.server));
     }
 
     synchronized boolean revoke(UUID id, long now) throws IOException {
@@ -196,6 +198,7 @@ final class InvitationStore {
     }
 
     record Issued(UUID id, String code) {}
+    record Redemption(UUID id, String server) {}
     private record Invite(UUID id, String server, UUID bound, long until, long grantSeconds, int uses) {}
     private record Grant(UUID id, String server, UUID profile, long until) {}
     private record Scope(UUID profile, String server) {}

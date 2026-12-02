@@ -5,6 +5,7 @@
 package xyz.gortex.gmcplugins.access.velocity;
 
 import com.google.inject.Inject;
+import com.velocitypowered.api.command.CommandSource;
 import com.velocitypowered.api.command.SimpleCommand;
 import com.velocitypowered.api.event.Subscribe;
 import com.velocitypowered.api.event.player.ServerPostConnectEvent;
@@ -118,6 +119,7 @@ public final class AccessVelocityPlugin {
                 try {
                     proxy.getScheduler().buildTask(AccessVelocityPlugin.this, () -> {
                         boolean applied = reload();
+                        logger.info("G-Access audit action=reload actor={} applied={}", actor(source), applied);
                         source.sendMessage(Component.text(applied
                                 ? "G-Access: допуски обновлены."
                                 : "G-Access: конфигурация не применена."));
@@ -145,7 +147,7 @@ public final class AccessVelocityPlugin {
         invitations = new InvitationStore(dataDirectory.resolve("invitations.tsv"));
     }
 
-    private void invitationCommand(com.velocitypowered.api.command.CommandSource source, String[] args) {
+    private void invitationCommand(CommandSource source, String[] args) {
         if (!active.policy().invitationsEnabled() || invitations == null || stopping) {
             return;
         }
@@ -179,8 +181,7 @@ public final class AccessVelocityPlugin {
         }
     }
 
-    private void processInvitation(com.velocitypowered.api.command.CommandSource source, String[] args, boolean redeem)
-            throws IOException {
+    private void processInvitation(CommandSource source, String[] args, boolean redeem) throws IOException {
         ActiveAccess rules = active;
         Instant now = clock.instant();
         if (redeem) {
@@ -188,12 +189,17 @@ public final class AccessVelocityPlugin {
             boolean inLobby = player.isActive() && player.getCurrentServer().map(connection ->
                     connection.getServerInfo().getName().equals(rules.policy().entryServer())).orElse(false);
             UUID profile = inLobby ? verifiedProfile(rules.provider(), player) : null;
-            boolean accepted = profile != null && canAttempt(profile)
-                    && invitations.redeem(args[1], profile, now.getEpochSecond(),
-                            server -> rules.policy().eligibleForInvitation(server, profile, now));
-            source.sendMessage(Component.text(accepted ? "Приглашение принято." : "Приглашение недоступно."));
+            var receipt = profile != null && canAttempt(profile)
+                    ? invitations.redeem(args[1], profile, now.getEpochSecond(),
+                            server -> rules.policy().eligibleForInvitation(server, profile, now))
+                    : Optional.<InvitationStore.Redemption>empty();
+            receipt.ifPresent(result -> logger.info("G-Access audit action=redeem profile={} invite={} server={}",
+                    profile, result.id(), result.server()));
+            source.sendMessage(Component.text(receipt.isPresent() ? "Приглашение принято." : "Приглашение недоступно."));
         } else if ("revoke".equalsIgnoreCase(args[0]) && args.length == 2) {
-            boolean removed = invitations.revoke(UUID.fromString(args[1]), now.getEpochSecond());
+            UUID id = UUID.fromString(args[1]);
+            boolean removed = invitations.revoke(id, now.getEpochSecond());
+            logger.info("G-Access audit action=revoke actor={} invite={} applied={}", actor(source), id, removed);
             source.sendMessage(Component.text(removed ? "Приглашение отозвано." : "Приглашение не найдено."));
             if (removed) {
                 checkSessions();
@@ -203,11 +209,15 @@ public final class AccessVelocityPlugin {
             var issued = invitations.issue(args[1], Long.parseLong(args[2]), Long.parseLong(args[3]),
                     Integer.parseInt(args[4]), args.length == 6 ? UUID.fromString(args[5]) : null,
                     now.getEpochSecond());
+            logger.info("G-Access audit action=issue actor={} invite={} server={}", actor(source), issued.id(), args[1]);
             source.sendMessage(Component.text("ID: " + issued.id() + ". Код: " + issued.code()));
-            logger.info("G-Access: создано приглашение {}.", issued.id());
         } else {
             source.sendMessage(Component.text("/gaccess invite <сервер> <срок-кода> <срок-допуска> <число> [UUID]"));
         }
+    }
+
+    private static String actor(CommandSource source) {
+        return source instanceof Player player ? player.getUniqueId().toString() : "non-player";
     }
 
     private boolean canAttempt(UUID profile) {
